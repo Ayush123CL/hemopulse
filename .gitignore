@@ -1,0 +1,29 @@
+# Build outputs
+build/
+*.o
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+*.lst
+
+# Simulation & logs
+*.vcd
+*.log
+uart*.txt
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+
+# OS noise
+.DS_Store
+Thumbs.db
+
+# Vendored third-party repos (pinned via *.COMMIT)
+third_party/FreeRTOS-Kernel/
+third_party/Unity/
