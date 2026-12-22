@@ -22,3 +22,8 @@ No expected outputs are included in this file.
 | 4 | 500 | 14417920 | 0x00DC0000 | 983040 | 0x000F0000 | 20 | 0x0000 |
 | 5 | 510 | 5898240 | 0x005A0000 | 327680 | 0x00050000 | 12 | 0x0000 |
 | 6 | 700 | 32768000 | 0x01F40000 | 327680 | 0x00050000 | 12 | 0x0000 |
+
+## Frame Context Inputs
+- `frame_seq`: `0` (`uint32_t`)
+- `drop_count`: `0` (`uint32_t`)
+- `ring_overflow_count`: `0` (`uint32_t`)

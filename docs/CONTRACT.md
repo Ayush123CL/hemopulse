@@ -1,6 +1,6 @@
 # HemoPulse Data & System Contract
 
-- **Version:** `1.0.1` (frozen prior to implementation; concrete gate thresholds pinned)
+- **Version:** `1.0.2` (frozen prior to implementation; concrete gate thresholds pinned)
 - **Project:** HemoPulse — INNOVOLT Winter Hackathon (PS 01)
 - **Scope:** Authoritative interface, fixed-point arithmetic, record format, memory budget, FreeRTOS task architecture, throughput, and C++/SystemC behavioral equivalence contract.
 - **Change Policy:** Do not modify this file without explicit team approval (see [AGENTS.md](../AGENTS.md)).
@@ -168,16 +168,16 @@ All fields in `hp_telemetry_frame_t` are **purely algorithmic and platform-indep
 | 4 | 2 | `uint16_t` | `version` | `0x0100U` (contract v1.0) |
 | 6 | 2 | `uint16_t` | `payload_len` | `192U` (bytes at offsets `8..199`) |
 | 8 | 4 | `uint32_t` | `frame_seq` | Monotonic telemetry frame counter |
-| 12 | 4 | `uint32_t` | `window_start_us` | Window start timestamp (`µs`) |
-| 16 | 4 | `uint32_t` | `window_end_us` | Window end timestamp (`µs`) |
+| 12 | 4 | `uint32_t` | `window_start_us` | Timestamp of first event in window (`µs`; `0U` if empty) |
+| 16 | 4 | `uint32_t` | `window_end_us` | Timestamp of last event in window (`µs`; `0U` if empty) |
 | 20 | 28 | `uint32_t[7]` | `class_counts[HP_CLASS_COUNT]` | Per-class event counts in window |
 | 48 | 4 | `uint32_t` | `raw_total` | Total classified events in window (saturates at `UINT32_MAX`) |
 | 52 | 4 | `uint32_t` | `corrected_total` | Coincidence-corrected total count in window |
 | 56 | 4 | `uint32_t` | `drop_count` | Cumulative dropped events |
-| 60 | 4 | `uint32_t` | `overflow_count` | Cumulative ring/bin overflow events |
+| 60 | 4 | `uint32_t` | `overflow_count` | Saturating sum of bin overflow and ring overflow counts |
 | 64 | 128 | `uint32_t[32]` | `hist_bins[HP_HIST_BINS]` | Fixed-bin amplitude/metric histogram (`HP_HIST_BINS = 32U`) |
 | 192 | 4 | `int32_t` | `mean_metric_q16` | Window mean of `metric_q16` (Q16.16) |
-| 196 | 4 | `int32_t` | `index_q16` | Derived window hematology index (Q16.16) |
+| 196 | 4 | `int32_t` | `index_q16` | Dead-time correction factor `factor_q16` (Q16.16) |
 | 200 | 4 | `uint32_t` | `crc32` | IEEE 802.3 CRC-32 over bytes `0..199` |
 
 - **CRC-32 specification:** Reflected polynomial `0xEDB88320U`, initial value `0xFFFFFFFFU`, final XOR `0xFFFFFFFFU`.
@@ -285,9 +285,9 @@ Evaluate rules in strict top-to-bottom order; the first matching class rule wins
    - Avoid linking `__aeabi_ldivmod` in the classify path; telemetry scaling may bound `sum_q16` or use an explicit shift/unsigned helper.
 3. **Coincidence correction (per window, telemetry path, zero `libm`):**
    - Pure integer / Q16.16 second-order non-paralyzable/Poisson dead-time approximation (no `exp()`, `log()`, or floats):
-     - Let `rt_q16` be the dimensionless occupancy estimate `raw_total * HP_DEAD_TIME_US * 65536 / window_us` in Q16.16 (where `window_us = (uint32_t)(window_end_us - window_start_us)`; guard `window_us == 0U` -> `rt_q16 = 0` and latch `HP_FLAG_DIV_GUARD`), clamped to `[0, HP_RT_MAX_Q16]` (`<= 0.50`).
+     - Let `rt_q16` be the dimensionless occupancy estimate computed with round-half-away-from-zero `(raw_total * HP_DEAD_TIME_US * HP_Q16_ONE + (window_us >> 1U)) / window_us` in Q16.16 (where `window_us = (uint32_t)(window_end_us - window_start_us)`; guard `(raw_total == 0U) || (window_us == 0U) || (window_us >= 0x80000000U)` -> `rt_q16 = 0` and latch `HP_FLAG_DIV_GUARD` where applicable), clamped to `[0, HP_RT_MAX_Q16]` (`<= 0.50`).
      - `factor_q16 = HP_Q16_ONE + rt_q16 + hp_q16_mul_sat(rt_q16, rt_q16)` (clamped to `INT32_MAX`).
-     - `corrected_total = clamp_u32((raw_total * (uint64_t)factor_q16 + (1ULL << 15)) >> 16)`, lower-bounded by `raw_total`.
+     - `corrected_total = clamp_u32((raw_total * (uint64_t)factor_q16 + (1ULL << 15)) >> 16)`, lower-bounded by `raw_total`. Assign `index_q16 = factor_q16`.
 
 ---
 
