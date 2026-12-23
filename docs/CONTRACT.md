@@ -1,381 +1,384 @@
-# HemoPulse Data & System Contract
+# HemoPulse Data and System Contract
 
-- **Version:** `1.0.2` (frozen prior to implementation; concrete gate thresholds pinned)
-- **Project:** HemoPulse — INNOVOLT Winter Hackathon (PS 01)
-- **Scope:** Authoritative interface, fixed-point arithmetic, record format, memory budget, FreeRTOS task architecture, throughput, and C++/SystemC behavioral equivalence contract.
-- **Change Policy:** Do not modify this file without explicit team approval (see [AGENTS.md](../AGENTS.md)).
+**Version 1.2 — PROPOSAL. Pending team approval and validation on training-generator data.**
 
----
-
-## 1. Governance & Non-Negotiable Constraints
-
-1. **Contract-first parity & model independence:**
-   - `firmware/` and `model_systemc/` implement this contract independently.
-   - `model_systemc/` **MUST NOT** `#include` any header or source file from `firmware/`.
-   - Both implementations must produce **bit-for-bit identical** algorithmic outputs when fed identical fixed-point stimulus vectors.
-2. **Anti-circularity & evaluation lock:**
-   - The stimulus generator stays independent of the adversarial evaluation suite.
-   - Firmware and model logic must never be tuned on adversarial cases.
-   - `tests_adversarial/` is locked: never read, modify, tune on, or print internal details from it.
-3. **Evidence rules:**
-   - No hand-written measurements anywhere in code, docs, or reports; all reported metrics must come from automated tool/script runs.
-   - Do not use `DWT->CYCCNT` under QEMU as timing or cycle-count evidence. Use calibrated timers and the documented cycle model (`CORE_HZ_MODEL`).
-4. **Zero floating-point in firmware:**
-   - No `float`, `double`, `libm`, soft-float helpers (`__aeabi_f*` / `__aeabi_d*`), or VFP opcodes anywhere in firmware.
-   - Firmware compiles with `arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -mfloat-abi=soft -Wdouble-promotion -ffreestanding -Wall -Wextra -Werror` (multilib `thumb/v7e-m/nofp`).
-   - FreeRTOS V11.3.0 uses `portable/GCC/ARM_CM3/port.c` (never `ARM_CM4F`).
-5. **Static allocation only:**
-   - No `heap_x.c`, no `malloc`/`calloc`/`realloc`/`free`.
-   - `configSUPPORT_STATIC_ALLOCATION = 1`, `configSUPPORT_DYNAMIC_ALLOCATION = 0`, `configUSE_TIMERS = 0`.
-   - Total RAM (`.data` + `.bss` + task stacks + main stack) must meet **<= 28,672 bytes** internal target and **< 32,768 bytes** hard PS limit.
+Scope: INNOVOLT PS 01. Supersedes all earlier contract drafts. No expected outputs or CRC values
+are pinned here. `[P]` marks a PROVISIONAL value or rule that the PS does not mandate.
+Numbers from the retired v1.1 reference script must not be used as expected results.
 
 ---
 
-## 2. Platform, Clocks & Interrupt Constants
+## A. Hard PS requirements
 
-| Constant | Value | Meaning / Note |
-| :--- | :--- | :--- |
-| Target board | QEMU `mps2-an386` | ARM Cortex-M4 (no FPU / soft-ABI) |
-| `SYS_TICK_HZ_ASSUMED` | `25,000,000 U` | Assumed QEMU SysTick / CPU clock (`configCPU_CLOCK_HZ`); **calibrate on Day 1** before relying on it for wall-clock timing |
-| `CORE_HZ_MODEL` | `80,000,000 U` | Cycle-model reference frequency only; never placed in `FreeRTOSConfig.h` |
-| `configTICK_RATE_HZ` | `1,000 U` | 1 ms FreeRTOS tick |
-| `configPRIO_BITS` | `8` | Measured via `NVIC_IPR0` write/readback on QEMU `mps2-an386` (note: typical Cortex-M4 silicon implements 3–4 bits) |
-| `configKERNEL_INTERRUPT_PRIORITY` | `0xFFU` | `(((1U << configPRIO_BITS) - 1U) << (8U - configPRIO_BITS))` — lowest urgency |
-| `configMAX_SYSCALL_INTERRUPT_PRIORITY` | `0x40U` | Bit 0 clear as required by FreeRTOS V11.3.0 when 8 priority bits are implemented |
-| ISR `FromISR` priority range | `0x40U` .. `0xFEU` | Every ISR calling FreeRTOS `...FromISR()` APIs must use numeric priority `>= 0x40U` and `< 0xFFU` (recommended: `0x40U`) |
+| ID | Requirement |
+|---|---|
+| A1 | Pure C bare-metal + FreeRTOS on Cortex-M4/M7 (QEMU or host mock), plus an equivalent C++/SystemC model with a documented cycle-cost model |
+| A2 | Dual-channel 5 MSPS per channel, 12-bit in 16-bit; Ch1 impedance, Ch2 forward scatter |
+| A3 | DMA half/full transfer, double buffering, adaptive baseline, hysteresis peak detector |
+| A4 | Priorities Pulse_ISR_Task > Classify_Task > Telemetry_Task; no classifier in Layer 1 |
+| A5 | Layer 1 keeps working with zero dropped pulses and no queue overflow if Layers 2/3 are delayed or stalled |
+| A6 | Q16.16 fixed-point data path; no FPU, float or soft-float |
+| A7 | Classification <= 15 us per pulse; state clock and measurement method |
+| A8 | 10,000 events/s sustained; >= 20,000 events/s for 100 ms; zero drops, zero queue overflows |
+| A9 | RAM (data + stacks + buffers) < 32,768 B; report flash |
+| A10 | Height, AUC, width; decision tree or linear classifier; RBC / platelet / artifact-unknown |
+| A11 | Every flagged event: class, confidence, contributing features |
+| A12 | Counts, volume histograms, MCV, RDW, MPV, anomaly flags; UART frames with CRC |
+| A13 | Coincidence, off-axis, overlap, cell-size, clog/bubble, drift/saturation/channel fault, dilution and compound handling per PS section 4 |
+
+## 0. Platform, governance, arithmetic
+
+- QEMU `mps2-an386`; `-mcpu=cortex-m4 -mthumb -mfloat-abi=soft`; FreeRTOS V11.3.0 `ARM_CM3` port.
+- Static allocation only. `configPRIO_BITS=8`, kernel priority `0xFF`, max syscall `0x40` (measured on QEMU).
+- `model_systemc/` includes no firmware file. Nothing is tuned on or read from `tests_adversarial/`.
+- Every reported measurement comes from a script.
+- `hp_q16_t` is int32 Q16.16. Features and outputs are Q16.16; event, bin and sample counts are integers.
+- uint64 is used only for integer multiply, divide and accumulation. **No 64-bit division in Layer 2.**
+- `rdiv(a,b) = (a + (b>>1)) / b`; if b == 0 return 0, set DIV_GUARD, clear the matching valid bit.
+- All signed scaling rounds half away from zero; saturate to int32 and set SATURATED.
+
+## 1. Input stream and run configuration
+
+Header: magic, version, n_pairs, `gain_a_q16`, `gain_b_q16`, `ch2_offset`, `boot_w`, `boot_r_q16`
+(last two from a calibration run). Body: interleaved `uint16_t ch1, uint16_t ch2`, low 12 bits.
+Both implementations read the same file. `run_diff.py` on event records is a Layer-2 unit harness
+only and does **not** demonstrate A1 equivalence.
+
+- Runs are shorter than 2^32 samples (about 859 s).
+- Sample index n to time without a divide: `us = (uint32_t)(((uint64_t)n * 0xCCCCCCCDu) >> 34)`.
+- DMA: double buffer, 2 halves x 256 pairs [P] (51.2 us per half).
+
+## 2. Layer 1 (Pulse_ISR_Task)
+
+The DMA ISR (priority 0x40) only notifies the task. Layer 1 uses no Q16.16 scaling, no division
+and no classifier. Filter and detector state persist across half buffers.
+
+**Filter.** Per channel moving average of 4 [P]: `s += x[n] - x[n-4]; y = s >> 2`. Preload with the first sample.
+
+**Baseline.** `acc` holds baseline << K, K = 10 [P]. `d = (int)y - (acc >> K)`.
+Update `acc += y - (acc >> K)` only when idle and `d < T_off`. Frozen during a pulse.
+Warm-up 1024 samples [P] with no detection; generator streams need a quiet preamble (C-6).
+
+**Noise and hysteresis [P].** While idle: `nz += |d| - (nz >> K)`, `noise = nz >> K`.
+`T_on = max(10, 6*noise)` (shifts and adds), `T_off = T_on >> 1`. Frozen during a pulse.
+
+**Pulse isolation.** Ch1 anchored. Start when `d1 > T_on`; end when `d1 <= T_off`.
+Ch2 is read at `n + ch2_offset` (default 0 [P], range 0..15) over the same window.
+- Samples are clamped to >= 0 before every sum and maximum.
+- `height_a/b` = maximum; `auc_a/b` = saturating uint32 sum; `width_samples` = samples in window.
+- At width 511: close, set CLAMPED_WIDTH, re-seed the baseline to the current y.
+- Widths under 5 samples [P] are discarded and counted in `glitch_count`.
+
+**peak_count [P].** `H = max(T_on, cur_max >> 3)`. Count a peak when d1 falls H below the running
+maximum; re-arm when it rises H above the running minimum. Count the last rise at pulse end.
+Saturate at 255.
+
+**Threshold trade-off.** Lower T_on finds smaller platelets but raises false counts from noise.
+Measure detection recall and false pulses per second for multipliers {4, 6, 8} at each noise
+level, and record the chosen point. A missed pulse here cannot be recovered later.
+
+**Faults [P].** Per block of 2^16 samples, inspect every 16th raw sample per channel.
+- Rail fault: >= 3/4 of inspected samples equal to 0 or 4095.
+- Flatline fault: max == min.
+- Dead Ch2: >= 32 Ch1 pulses in the block and no `height_b` above T_on of Ch2.
+- FAULT_x after 2 consecutive bad blocks; sticky.
+- DRIFT: |baseline - warm-up baseline| > 100 counts.
+- SAT_x (pulse): raw maximum in the pulse >= 4090. Sustained rail is a fault, not SAT.
+
+### 2.1 Event, 24 bytes, 4-byte aligned
+
+| Off | Type | Field |
+|---:|---|---|
+| 0 | u32 | seq (assigned to every detected pulse, even if then dropped) |
+| 4 | u32 | timestamp_us (onset) |
+| 8 | u32 | auc_a |
+| 12 | u32 | auc_b |
+| 16 | u16 | height_a |
+| 18 | u16 | height_b |
+| 20 | u16 | width_samples |
+| 22 | u8 | flags: 0 SAT_A, 1 SAT_B, 2 DRIFT, 3 CLAMPED_WIDTH, 4 OVF_BEFORE |
+| 23 | u8 | peak_count |
+
+OVF_BEFORE is an addition needed for a deterministic RING_OVERFLOW: after a failed enqueue the
+producer sets it on the next event it enqueues.
+
+### 2.2 Status record, 16 bytes (ring of 16)
+
+`u32 tick_us; u32 bits (FAULT_A, FAULT_B, DRIFT, RUN_END); u16 base_a; u16 base_b; u16 noise_a; u16 noise_b;`
+One per block and one at run end. `tick_us = min(block end, onset of any open pulse)`, so no later
+event can be older. Classify applies all status records with `tick_us <= event.timestamp_us` before
+that event. Ticks also close windows when no pulses arrive.
+
+## 3. Layer 2 (Classify_Task)
+
+### 3.1 Features (32-bit only)
+
+| Feature | Formula |
+|---|---|
+| vol_q16 | `min((uint64_t)height_a * (uint64_t)gain_a_q16, INT32_MAX)` |
+| hb_q16 | same with height_b, gain_b_q16 |
+| auc_a_f, auc_b_f | `auc << 6` (unit: 1024 counts) |
+| width | integer samples |
+| r_w = auc_a/height_a | `((auc_a << 11) / height_a) << 5` |
+| r_h = height_b/height_a | `(height_b << 16) / height_a` |
+| r_a = auc_b/auc_a | `((auc_b << 11) / auc_a) << 5`, saturating before the shift |
+| peak_count | integer |
+
+A zero denominator gives 0 and DIV_GUARD. auc <= 511*4095, so `auc << 11` fits uint32.
+Gain changes affect vol_q16 and heights; bead calibration is a stretch goal.
+
+### 3.2 Pre-rules (first match)
+
+| Rule | Condition | Result |
+|---:|---|---|
+| 1 | SAT_A | ARTIFACT, SATURATED |
+| 2 | CLAMPED_WIDTH, or width outside 10..500 [P] | ARTIFACT, INVALID_WIDTH |
+| 3 | vol < 2 fL [P] | ARTIFACT, BELOW_THRESHOLD |
+| 4 | `2*width >= 3*ref_w` AND `2*(uint64_t)auc_a >= 3*(uint64_t)ref_r*height_a` [P] | COINCIDENCE |
+| 5 | peak_count >= 2 [P] | OFFAXIS, M_SHAPE |
+
+`ref_r` is an integer number of samples. SAT_B never rejects a pulse: it sets CH_B_INVALID and
+uses the Ch1-only path. FAULT_B also sets CH_B_INVALID on each affected event, which tells which
+tree a record's leaf index refers to. Rule 4 uses both PS features. It cannot see two cells that overlap almost
+exactly, and a long M-shaped pulse may match it.
+
+### 3.3 Classical baseline [P]
+
+PLT: 2..20 fL. RBC: 36 <= vol < 160 fL. Otherwise UNKNOWN. Volume only.
+
+### 3.4 Tree [P]
+
+Depth <= 4, integer thresholds, trained offline on training-generator data, exported as a
+generated header. Inputs: vol_q16, hb_q16, auc_a_f, auc_b_f, width, r_w, r_h, r_a, peak_count.
+It applies to pulses that pass the pre-rules and must handle 20-36 fL (giant platelet vs RBC
+fragment) using Ch1 and Ch2. A second Ch1-only tree is used when FAULT_B or CH_B_INVALID.
+A leaf whose calibrated best-class probability is below 0.75 [P] returns UNKNOWN with that
+probability as confidence.
+
+### 3.5 Confidence
+
+- Margin bin without division: for each test on the path, with `d = |lhs - rhs|` and
+  `t = |rhs|`: `b = (8d >= t) + (4d >= t) + (2d >= t)`. Use the smallest b.
+- `confidence = CONF_LUT[rule or leaf][b]`, built offline on a calibration split that was not used
+  for training: `round(255 * (correct + 1) / (total + 2))`.
+- Report: ECE (10 bins), Brier score, reliability table, confusion matrix, and Q16.16 vs float
+  tree label agreement and accuracy loss. Targets are [P].
+
+### 3.6 Classes and flags
+
+Classes: 0 UNKNOWN, 1 RBC, 2 PLT, 3 ARTIFACT, 4 COINCIDENCE, 5 OFFAXIS. PS grouping: 0, 3, 4, 5
+are artifact/unknown.
+
+Flags (bit): 0 SATURATED, 1 COINCIDENCE, 2 BELOW_THRESHOLD, 3 INVALID_WIDTH, 4 DIV_GUARD,
+5 SEQ_GAP, 6 TIME_REVERSAL, 7 RING_OVERFLOW, 8 M_SHAPE, 9 LARGE (vol >= 160 fL), 10 CH_B_INVALID.
+
+- SEQ_GAP: not the first event and `seq != (uint32_t)(prev_seq + 1u)`.
+- TIME_REVERSAL: not the first event and `((uint32_t)(ts - prev_ts) & 0x80000000u) != 0`. Never advances a window.
+- RING_OVERFLOW: the event has OVF_BEFORE.
+- DIV_GUARD: per 3.1.
+
+### 3.7 Flagged class record, 16 bytes
+
+Emitted when class is not RBC/PLT or flags != 0. Four uint32 words, packed with explicit shifts
+(no C bit-fields):
+
+| Word | Bits (low first) |
+|---|---|
+| w0 | height_a:12, height_b:12, confidence:8 |
+| w1 | auc_a:21, flags:11 |
+| w2 | auc_b:21, width:9, min(peak_count,3):2 |
+| w3 | seq:25, class:3, rule_or_leaf:4 |
+
+These are all the raw inputs, so every feature can be recomputed from the record and run
+configuration. A depth-4 tree has at most 16 leaves; w3 rule_or_leaf is the rule id (1..5) when
+class is from a pre-rule (ARTIFACT, COINCIDENCE, OFFAXIS), else the leaf index.
+
+## 4. Windows, statistics, correction
+
+- Window k = `[k*100000, (k+1)*100000)` us [P]. An event or status tick at or past the boundary
+  closes all earlier windows (empty ones too). RUN_END closes the last. No RTOS timer.
+- Statistics are cumulative.
+
+### 4.1 Reference medians
+
+Valid single-peak pulse: passes rules 1-3 and peak_count == 1, **including wide ones**.
+Per window, uint16 histograms of width and of `r_w >> 16`: 128 bins of 4 samples, plus 16 coarse
+groups of 8 bins so the median scan is at most 24 steps. Median = `4*b + 2` for the first bin
+with `2*cum >= total`.
+- Window 0 uses boot_w and boot_r from calibration.
+- A window with >= 32 such pulses [P] sets ref_w and ref_r for the next; else keep the previous.
+
+### 4.2 Volume accumulators
+
+Histograms: RBC 32 bins of 4 fL from 32 fL; PLT 32 bins of 1 fL from 0.
+```c
+rbc_bin = ((uint32_t)vol <= (32u<<16)) ? 0u : min(31u, ((uint32_t)vol - (32u<<16)) >> 18);
+plt_bin = min(31u, (uint32_t)vol >> 16);
+```
+Internally `vol_q4 = ((uint32_t)vol + 2048u) >> 12` keeps `n * sumsq` within uint64.
+**Error budget:** rounding error <= 1/32 fL per cell (about 0.035% of a 90 fL MCV). It is internal
+and never output in Q4.
+
+- MCV_q16 = rdiv(sum_rbc << 12, n_rbc); MPV_q16 = rdiv(sum_plt << 12, n_plt)
+- RDW-CV (percent, Q16.16) = rdiv(isqrt64(D) * 6553600, sum_rbc), with
+  `D = (uint64_t)n*sumsq - (uint64_t)sum*sum`. Needs n_rbc >= 2, else 0 and invalid.
+- **RUN_LIMIT** applies only to volume accumulators: at 2^20 cells of a population, stop adding to
+  its n, sum and sumsq. Class counts and histograms continue with uint32 saturation.
+
+### 4.3 Count assignment and coincidence correction
+
+COINCIDENCE and OFFAXIS pulses are assigned by their own size: vol >= 28 fL [P] to RBC, else PLT.
+Never by the global ratio. ARTIFACT is excluded. UNKNOWN is counted in occupancy only.
+
+```c
+m      = all pulses except ARTIFACT;
+tau_q4 = 16u * ref_w;
+x_q16  = rdiv((uint64_t)m * (uint64_t)tau_q4 * 65536u, (uint64_t)elapsed_us * 80u);
+corr_rbc = (uint32_t)(((uint64_t)pop_rbc * factor_q16 + 32768u) >> 16);  /* same for plt */
+```
+LUT [P], paralyzable Poisson model: `L[k] = round(65536 * exp(u))` where `u*exp(-u) = k/64`,
+k = 0..16. Generated by a host script into integer headers, one for each implementation.
+Linear interpolation: `i = x>>10; f = x & 1023; L[i] + (((L[i+1]-L[i])*f + 512) >> 10)`.
+x >= 16384 clamps to L[16]. Validate the model, and whether detected doublets should count
+twice, against generator ground truth.
+
+## 5. Run flags, faults, frames
+
+| Bit | Flag | Rule | Reported trigger metrics |
+|---:|---|---|---|
+| 0 | HIGH_CONC | factor_q16 >= 72818 (about 10% loss) [P] or x clamped | factor, x |
+| 1 | CLOG_WARNING | window median width: `4*med >= 5*boot_w` [P] | med_w, boot_w |
+| 2 | CLOG_BUBBLE | complete window k>=1: warning and `4*n_k <= 3*n0`, or `4*n_k < n0` [P] | n0, n_window |
+| 3 | DRIFT | status or event | |
+| 4, 5 | FAULT_A, FAULT_B | section 2 | |
+| 6, 7 | MICRO, MACRO | MCV < 80 / > 100 fL [P] | mcv |
+| 8 | ANISO | RDW-CV > 14.5% [P] | rdw |
+| 9 | REPORT_QUEUE_OVERFLOW | report ring full | counter |
+| 10 | RUN_LIMIT | 4.2 | |
+| 11, 12 | SAT_A, SAT_B | any | |
+| 13 | DIV_GUARD | any run-level zero denominator | valid_mask |
+| 31 | RUN_FINAL | | |
+
+No per-flag confidence. A run that starts clogged has a poor n0 reference.
+
+valid_mask bits: 0 RBC count, 1 PLT count, 2 RBC hist, 3 PLT hist, 4 MCV, 5 RDW, 6 MPV.
+Invalid fields are sent as 0.
+- **FAULT_A:** all bits clear.
+- **FAULT_B:** RBC count, RBC hist, MCV, RDW stay (degraded, flag active); 20-36 fL becomes UNKNOWN
+  with low confidence; PLT count, PLT hist, MPV are cleared because Ch2 is required to confirm
+  platelets [P].
+
+### 5.1 Telemetry frame, 356 bytes, little-endian
+
+| Off | Type | Field |
+|---:|---|---|
+| 0 | u32 | magic 0x48505431 |
+| 4, 6 | u16, u16 | version 0x0120; payload_len 344 |
+| 8, 12, 16 | u32 | frame_seq; elapsed_us; run_flags |
+| 20 | u32[6] | class_counts |
+| 44, 48 | u32 | corr_rbc, corr_plt |
+| 52, 56 | u32 | factor_q16, x_q16 |
+| 60, 64, 68 | i32 | mcv_q16, mpv_q16, rdw_cv_q16 |
+| 72, 76, 80 | u32 | valid_mask, drop_count, report_overflow_count |
+| 84, 88 | u32 | n_window (valid single-peak), n0 |
+| 92, 94 | u16 | med_w, boot_w |
+| 96, 224 | u32[32] | rbc_hist, plt_hist |
+| 352 | u32 | CRC-32 IEEE (reflected 0xEDB88320, init and xorout all ones) over 0..351 |
+
+Flagged records go out in batches: `u32 magic; u16 count; u16 reserved; count x 16 B (count <= 16); u32 crc32`.
+The required UART drain rate is about 16.75 B per flagged event at full batches.
+
+## 6. Queues, snapshots, memory
+
+- All inter-task queues are SPSC with acquire/release; no mutex; producers never block.
+- Classify copies statistics into one of two snapshot buffers and publishes with release;
+  Telemetry reads with acquire. If both are busy, skip that frame; totals are cumulative.
+- Event ring 512: Classify may stall 25.6 ms at 20,000 events/s before overflow.
+
+### 6.1 Report ring: 448 records
+
+On full: drop the new record, raise REPORT_QUEUE_OVERFLOW and count it. Cumulative statistics
+and flags are unaffected. **This is a physical SRAM bound, and it is not claimed as compliant with
+A11/A8 (see C-2).**
+
+Arithmetic bound (ring empty at stall start, Telemetry fully stalled; 20,000/s for 100 ms then
+10,000/s). **Not yet proven by test.**
+
+| Flagged fraction | Longest stall with zero report overflow |
+|---:|---:|
+| 5% | 796 ms |
+| 10% | 348 ms |
+| 22.4% | 100 ms |
+| 50% | 44.8 ms |
+| 100% | 22.4 ms |
+
+### 6.2 RAM estimate (design figures; verify with arm-none-eabi-size and the map)
+
+| Item | Bytes |
+|---|---:|
+| Event ring 512 x 24 | 12,288 |
+| Report ring 448 x 16 | 7,168 |
+| DMA double buffer 2 x 256 pairs x 4 | 2,048 |
+| Stacks: Pulse 256 w, Classify 384 w, Telemetry 512 w, Idle 128 w | 5,120 |
+| MSP stack | 1,024 |
+| TCBs | 400 |
+| Live statistics + 2 snapshots | 1,104 |
+| Median histograms (2 x (128+16) x u16) | 576 |
+| Frame buffers 2 x 356 | 712 |
+| TX batch buffer + health record | 284 |
+| Status ring + Layer 1 state | 384 |
+| Other .data/.bss | 1,024 |
+| **Total** | **32,132** |
+| Margin under 32,768 | 636 |
+
+The margin is thin. The maximum ring by this arithmetic is 487 records; 448 keeps a reserve.
+This exceeds the previous team target of 28,672 B. With 256 records the total is 29,060 B.
+Team must choose, then update AGENTS.md. Stack sizes need high-water-mark proof.
+
+## 7. Timing
+
+- **Model clock 80 MHz.** Layer 2 budget: 1,200 cycles/pulse, measured from dequeue through
+  features, classify, statistics and report enqueue. Include the worst case: a pulse that also
+  closes a window (median scan, snapshot copy, histogram clear).
+- **Layer 1 budget:** one half buffer (256 pairs) is 4,096 cycles, or **16 cycles per pair**,
+  including preemption by ISRs.
+- **Cycle table [P]** (Cortex-M4, zero wait states, to be checked against the TRM): ALU/shift 1;
+  MUL, MLA, UMULL 1; UDIV 12 (worst); LDR/STR 2; LDM/STM 1+N; branch not taken 1, taken 4;
+  BL 4; exception entry 12. The model counts instructions per path, cross-checked with objdump.
+  The same table is only an assumption for M7. QEMU is not cycle accurate.
+
+### 7.1 Feasibility risk (highest priority to resolve)
+
+Total load must satisfy `5e6*c_L1 + 20000*c_L2 + telemetry < 80e6`.
+At c_L2 = 1,200 and 90% load, c_L1 must be <= **9.6 cycles per pair**. A dual-channel filter,
+baseline and hysteresis loop in C is likely to cost more than that. Measure a Layer 1 prototype
+before building anything else. Options if it fails: DSP SIMD on packed pairs; a coarse idle
+search with full-rate reprocessing around crossings (changes results, so both implementations
+must adopt it); or a higher stated clock (allowed to be stated, C-4).
+
+## 8. Equivalence
+
+Same sample file into firmware and model. Compare byte for byte: events, status records, class
+records, frames. Health data is excluded. Compare on unstalled runs; under stall tests compare
+only the items both emitted. Test vectors and expected outputs are written only after approval.
 
 ---
 
-## 3. Fixed-Point Arithmetic (`Q16.16`)
+## B. Provisional parameters awaiting training-generator confirmation
 
-### 3.1 Representation
+Every `[P]` above: filter length, K, warm-up, DMA half size, noise multipliers, minimum and
+maximum width, peak hysteresis, Ch2 offset, fault and drift limits, volume gates, assignment
+split (28 fL), coincidence factor 1.5 and AND logic, median minimum (32), tree depth, unknown
+cutoff, confidence targets, window length, LUT model, dilution limit, clog ratios, MICRO/MACRO/
+ANISO limits, PLT dependence on Ch2, cycle table, ring and stack sizes.
 
-- **Canonical fixed-point type:** `typedef int32_t hp_q16_t;` (signed **Q16.16** two's-complement).
-- **Scale factor:** `HP_Q16_ONE = 65536` (`1 << 16`).
-- **Half-LSB constant:** `HP_Q16_HALF = 32768` (`1 << 15`).
-- **Resolution (1 LSB):** `2^-16` (exact binary fraction).
-- **Representable range:** `[HP_Q16_MIN, HP_Q16_MAX] = [INT32_MIN, INT32_MAX] = [-2147483648, +2147483647]` (i.e., `[-32768.0, +32767.99998474121...]`).
-- **Permitted intermediates:** `int64_t` and `uint64_t` are allowed for multiply, accumulate, and shift intermediates to prevent overflow.
-- **Prohibited in classify path:** **No `int64_t` / `uint64_t` division** anywhere in the classify path (prevents linking `__aeabi_ldivmod`). Verify via `arm-none-eabi-nm` and `arm-none-eabi-objdump`.
+## C. Open organizer clarifications
 
-### 3.2 Exact Rounding, Shifting & Saturation Rules
-
-All operations below must be implemented identically in C (`firmware/`) and C++/SystemC (`model_systemc/`) without relying on implementation-defined signed right shifts or signed overflow:
-
-1. **Saturating Add (`hp_q16_add_sat(a, b)`):**
-   - Compute `int64_t sum = (int64_t)a + (int64_t)b;`.
-   - If `sum > INT32_MAX`, return `INT32_MAX` and signal saturation (`HP_FLAG_SATURATED`).
-   - If `sum < INT32_MIN`, return `INT32_MIN` and signal saturation (`HP_FLAG_SATURATED`).
-   - Otherwise return `(int32_t)sum`.
-
-2. **Saturating Subtract (`hp_q16_sub_sat(a, b)`):**
-   - Compute `int64_t diff = (int64_t)a - (int64_t)b;`.
-   - Clamp identically to `[INT32_MIN, INT32_MAX]` and signal `HP_FLAG_SATURATED` on clamp.
-
-3. **Saturating Multiply (`hp_q16_mul_sat(a, b)`):**
-   - Compute `int64_t prod = (int64_t)a * (int64_t)b;` (max magnitude is `2^62`, so `prod` never overflows `int64_t`).
-   - Record `bool neg = (prod < 0);`.
-   - Compute unsigned magnitude: `uint64_t mag = neg ? ((uint64_t)(-(prod + 1)) + 1ULL) : (uint64_t)prod;`.
-   - Round half away from zero: `mag += (1ULL << 15);`.
-   - Unsigned shift: `mag >>= 16;` (always well-defined on all hosts and targets).
-   - Saturate:
-     - If `!neg && mag > (uint64_t)INT32_MAX`: signal `HP_FLAG_SATURATED`, return `INT32_MAX`.
-     - If `neg && mag >= 0x80000000ULL`: if `mag > 0x80000000ULL`, signal `HP_FLAG_SATURATED`; return `INT32_MIN`.
-   - Otherwise return `neg ? -(int32_t)mag : (int32_t)mag`.
-
-4. **Division-Free Scaling in Classify Path (`hp_q16_div_recip_sat(num, recip_q16)`):**
-   - Ratios in the classify path **must** multiply by a precomputed Q16.16 reciprocal constant (`hp_q16_mul_sat(num, recip_q16)`) or right-shift by a compile-time power of two.
-   - If a denominator is zero or invalid before a ratio/index step, return `0` and set `HP_FLAG_DIV_GUARD`.
-
-5. **Unsigned Right Shift Scaling for Non-Negative Magnitudes:**
-   - Power-of-two scaling on non-negative values uses `(uint32_t)` or `(uint64_t)` shifts.
-   - Signed division/rounding for telemetry averages (outside the classify path) uses magnitude-based round-half-away-from-zero: `(mag + (den / 2U)) / den`, returning `0` with `HP_FLAG_DIV_GUARD` if `den == 0U`.
-
----
-
-## 4. Canonical Record Formats
-
-All records are **little-endian**, fixed-width (`<stdint.h>`), use **no bit-fields**, and contain **zero implicit padding**. Both C and C++/SystemC implementations must assert struct sizes with `_Static_assert` / `static_assert`.
-
-### 4.1 Raw Pulse Event — `hp_pulse_event_t` (20 bytes, 4-byte aligned)
-
-| Offset | Size | Type | Field | Description |
-| ---: | ---: | :--- | :--- | :--- |
-| 0 | 4 | `uint32_t` | `seq` | Monotonic event sequence number (wraps mod `2^32`) |
-| 4 | 4 | `uint32_t` | `timestamp_us` | Event timestamp in microseconds (wraps mod `2^32`) |
-| 8 | 4 | `int32_t` | `ch_a_q16` | Primary calibrated cell-volume channel in femtoliters (`fL`, Q16.16; `1.0 fL = 65536`) |
-| 12 | 4 | `int32_t` | `ch_b_q16` | Secondary normalized optical / side-scatter channel (dimensionless Q16.16) |
-| 16 | 2 | `uint16_t` | `width_us` | Pulse duration above detection threshold (microseconds) |
-| 18 | 2 | `uint16_t` | `flags` | Input flag bitmask (`HP_EVT_FLAG_*`) |
-
-**Input event flags (`uint16_t`):**
-
-| Macro | Value | Meaning |
-| :--- | :--- | :--- |
-| `HP_EVT_FLAG_NONE` | `0x0000U` | No flags set |
-| `HP_EVT_FLAG_SAT_CH_A` | `0x0001U` | Front-end / ADC saturation on channel A |
-| `HP_EVT_FLAG_SAT_CH_B` | `0x0002U` | Front-end / ADC saturation on channel B |
-| `HP_EVT_FLAG_BASELINE_DRIFT` | `0x0004U` | Front-end baseline drift warning |
-| `HP_EVT_FLAG_COINC_HINT` | `0x0008U` | Front-end multi-peak / overlap hint |
-| Reserved | `0x0010U`–`0x8000U` | Must be `0U` |
-
-### 4.2 Classified Event Record — `hp_class_record_t` (16 bytes, 4-byte aligned)
-
-| Offset | Size | Type | Field | Description |
-| ---: | ---: | :--- | :--- | :--- |
-| 0 | 4 | `uint32_t` | `seq` | Verbatim copy of input `hp_pulse_event_t.seq` |
-| 4 | 4 | `uint32_t` | `timestamp_us` | Verbatim copy of input `hp_pulse_event_t.timestamp_us` |
-| 8 | 4 | `int32_t` | `metric_q16` | Primary volume metric copied verbatim from `hp_pulse_event_t.ch_a_q16` (`fL`, Q16.16) |
-| 12 | 1 | `uint8_t` | `class_code` | Assigned class code (`hp_class_t`) |
-| 13 | 1 | `uint8_t` | `reserved` | Always `0U` |
-| 14 | 2 | `uint16_t` | `flags` | Output classification flag bitmask (`HP_FLAG_*`) |
-
-### 4.3 Class Codes (`hp_class_t`, stored as `uint8_t`)
-
-| Enumerator | Value | Description |
-| :--- | ---: | :--- |
-| `HP_CLASS_UNKNOWN` | `0U` | Outside defined gates / unclassifiable |
-| `HP_CLASS_RBC` | `1U` | Red blood cell |
-| `HP_CLASS_PLT` | `2U` | Platelet |
-| `HP_CLASS_WBC` | `3U` | White blood cell |
-| `HP_CLASS_DEBRIS` | `4U` | Below lower amplitude/scatter gate (debris/noise) |
-| `HP_CLASS_COINCIDENCE` | `5U` | Overlapping / doublet event |
-| `HP_CLASS_ARTIFACT` | `6U` | Saturated, invalid width, or timing artifact |
-| `HP_CLASS_COUNT` | `7U` | Array sizing sentinel (never emitted as a record class) |
-
-### 4.4 Output Classification Flags (`uint16_t`)
-
-| Macro | Value | Meaning |
-| :--- | :--- | :--- |
-| `HP_FLAG_NONE` | `0x0000U` | Clean classification |
-| `HP_FLAG_SATURATED` | `0x0001U` | Input saturation or Q16.16 arithmetic saturation occurred |
-| `HP_FLAG_COINCIDENCE` | `0x0002U` | Inter-arrival coincidence or front-end coincidence hint triggered |
-| `HP_FLAG_BELOW_THRESHOLD` | `0x0004U` | Signal below valid pulse threshold |
-| `HP_FLAG_INVALID_WIDTH` | `0x0008U` | `width_us == 0` or exceeds valid physiological bound |
-| `HP_FLAG_DIV_GUARD` | `0x0010U` | Zero/unsafe denominator guarded (`0` returned) |
-| `HP_FLAG_SEQ_GAP` | `0x0020U` | `seq != (uint32_t)(prev_seq + 1U)` after first event |
-| `HP_FLAG_TIME_REVERSAL` | `0x0040U` | Signed wrap-aware delta `(int32_t)(timestamp_us - prev_timestamp_us) < 0` |
-| `HP_FLAG_RING_OVERFLOW` | `0x0080U` | Event ring overflow occurred since previous emitted record |
-| Reserved | `0x0100U`–`0x8000U` | Must be `0U` |
-
-### 4.5 Telemetry Frame — `hp_telemetry_frame_t` (204 bytes, 4-byte aligned)
-
-All fields in `hp_telemetry_frame_t` are **purely algorithmic and platform-independent** so that the entire 204-byte frame, including `crc32`, matches bit-for-bit between firmware and SystemC.
-
-| Offset | Size | Type | Field | Description |
-| ---: | ---: | :--- | :--- | :--- |
-| 0 | 4 | `uint32_t` | `magic` | `0x48505431U` (`"HPT1"`) |
-| 4 | 2 | `uint16_t` | `version` | `0x0100U` (contract v1.0) |
-| 6 | 2 | `uint16_t` | `payload_len` | `192U` (bytes at offsets `8..199`) |
-| 8 | 4 | `uint32_t` | `frame_seq` | Monotonic telemetry frame counter |
-| 12 | 4 | `uint32_t` | `window_start_us` | Timestamp of first event in window (`µs`; `0U` if empty) |
-| 16 | 4 | `uint32_t` | `window_end_us` | Timestamp of last event in window (`µs`; `0U` if empty) |
-| 20 | 28 | `uint32_t[7]` | `class_counts[HP_CLASS_COUNT]` | Per-class event counts in window |
-| 48 | 4 | `uint32_t` | `raw_total` | Total classified events in window (saturates at `UINT32_MAX`) |
-| 52 | 4 | `uint32_t` | `corrected_total` | Coincidence-corrected total count in window |
-| 56 | 4 | `uint32_t` | `drop_count` | Cumulative dropped events |
-| 60 | 4 | `uint32_t` | `overflow_count` | Saturating sum of bin overflow and ring overflow counts |
-| 64 | 128 | `uint32_t[32]` | `hist_bins[HP_HIST_BINS]` | Fixed-bin amplitude/metric histogram (`HP_HIST_BINS = 32U`) |
-| 192 | 4 | `int32_t` | `mean_metric_q16` | Window mean of `metric_q16` (Q16.16) |
-| 196 | 4 | `int32_t` | `index_q16` | Dead-time correction factor `factor_q16` (Q16.16) |
-| 200 | 4 | `uint32_t` | `crc32` | IEEE 802.3 CRC-32 over bytes `0..199` |
-
-- **CRC-32 specification:** Reflected polynomial `0xEDB88320U`, initial value `0xFFFFFFFFU`, final XOR `0xFFFFFFFFU`.
-
-### 4.6 Platform Health Record — `hp_health_record_t` (16 bytes, firmware-only)
-
-Kept separate from `hp_telemetry_frame_t` so runtime stack/idle telemetry never perturbs bit-exact cross-target parity or frame CRC-32:
-
-| Offset | Size | Type | Field | Description |
-| ---: | ---: | :--- | :--- | :--- |
-| 0 | 12 | `uint32_t[3]` | `stack_hwm_words[3]` | `uxTaskGetStackHighWaterMark()` for `[Pulse_ISR_Task, Classify_Task, Telemetry_Task]` |
-| 12 | 4 | `uint32_t` | `idle_counter` | Incremented in `vApplicationIdleHook()` |
-
----
-
-## 5. Frozen Thresholds, Statistical Definitions & Coincidence Correction
-
-### 5.1 Pinned Gate, Histogram & Dead-Time Constants
-
-All constants below are frozen prior to implementation and adversarial evaluation. They must be duplicated verbatim (independently, with no cross-includes) in `firmware/` and `model_systemc/`.
-
-| Constant | Type | Exact Value | Hex | Physical / Meaning |
-| :--- | :--- | ---: | :--- | :--- |
-| `HP_DEAD_TIME_US` | `uint32_t` | `15U` | `0x0000000F` | Inter-arrival coincidence dead-time window (`15 µs`) |
-| `HP_RT_MAX_Q16` | `int32_t` | `32768` | `0x00008000` | Maximum allowed `r·τ` occupancy (`0.50` in Q16.16) |
-| `HP_WIDTH_MIN_US` | `uint16_t` | `2U` | `0x0002` | Minimum valid pulse width (`2 µs`; below = glitch) |
-| `HP_WIDTH_MAX_US` | `uint16_t` | `100U` | `0x0064` | Maximum valid pulse width (`100 µs`; above = clog/bubble) |
-| `HP_HIST_BINS` | `uint32_t` | `32U` | `0x00000020` | Fixed histogram bin count |
-| `HP_HIST_MIN_Q16` | `int32_t` | `0` | `0x00000000` | Histogram lower bound (`0.0 fL`) |
-| `HP_HIST_SHIFT` | `uint32_t` | `20U` | `0x00000014` | Right-shift for bin width `2^20 / 2^16 = 16.0 fL` |
-| `HP_HIST_BIN_WIDTH_Q16` | `int32_t` | `1048576` | `0x00100000` | Exact bin width (`16.0 fL` in Q16.16) |
-| `HP_HIST_MAX_Q16` | `int32_t` | `33554432` | `0x02000000` | Exclusive upper edge `32 × 16.0 = 512.0 fL` |
-| `HP_DEBRIS_VOL_MAX_Q16` | `int32_t` | `131072` | `0x00020000` | Debris upper bound (`< 2.0 fL`) |
-| `HP_PLT_VOL_MIN_Q16` | `int32_t` | `131072` | `0x00020000` | PLT volume lower bound (`>= 2.0 fL`) |
-| `HP_PLT_VOL_MAX_Q16` | `int32_t` | `1310720` | `0x00140000` | PLT volume upper bound (`<= 20.0 fL`) |
-| `HP_RBC_VOL_MIN_Q16` | `int32_t` | `2359296` | `0x00240000` | RBC volume lower bound (`>= 36.0 fL`; PLT/RBC gap `(20.0, 36.0) fL` -> `UNKNOWN`) |
-| `HP_RBC_NORM_MIN_Q16` | `int32_t` | `5242880` | `0x00500000` | Reference normal MCV lower bound (`80.0 fL`, diagnostic/test reference) |
-| `HP_RBC_NORM_MAX_Q16` | `int32_t` | `6553600` | `0x00640000` | Reference normal MCV upper bound (`100.0 fL`, diagnostic/test reference) |
-| `HP_RBC_VOL_MAX_Q16` | `int32_t` | `10485760` | `0x00A00000` | RBC volume exclusive upper bound (`< 160.0 fL`) |
-| `HP_WBC_VOL_MIN_Q16` | `int32_t` | `10485760` | `0x00A00000` | Intact WBC volume lower bound (`>= 160.0 fL`) |
-| `HP_WBC_VOL_MAX_Q16` | `int32_t` | `29491200` | `0x01C20000` | WBC volume inclusive upper bound (`<= 450.0 fL`) |
-| `HP_ART_VOL_MAX_Q16` | `int32_t` | `29491200` | `0x01C20000` | Upper artifact/saturation volume cutoff (`> 450.0 fL` -> `ARTIFACT`) |
-| `HP_OPT_PLT_MAX_Q16` | `int32_t` | `655360` | `0x000A0000` | PLT optical/side-scatter inclusive upper bound (`<= 10.0`) |
-| `HP_OPT_WBC_MIN_Q16` | `int32_t` | `1310720` | `0x00140000` | Optical WBC gate for `[36.0, 160.0) fL` overlap (`>= 20.0`) |
-| `HP_OPT_MAX_Q16` | `int32_t` | `65536000` | `0x03E80000` | Optical/side-scatter saturation cutoff (`> 1000.0` -> `ARTIFACT`) |
-
-**Dead-time math verification (`HP_DEAD_TIME_US = 15U`):**
-- At peak burst `r_max = 20,000 events/s` (`0.02 events/µs`, mean spacing `50 µs`):
-  `r · τ = 20,000 × 15 µs = 0.30` (`rt_q16 = 19,661`, strictly `<= HP_RT_MAX_Q16 = 32,768` with 40% headroom).
-- Maximum arrival rate before clamping at `r · τ = 0.50`: `0.50 / 15 µs = 33,333.3 events/s`.
-- 2nd-order series `1 + rτ + (rτ)²` vs. exact non-paralyzable `1 / (1 - rτ)`:
-  - At `10,000 events/s` (`rτ = 0.15`): `1.1725` vs. `1.1765` (`-0.34%` relative error).
-  - At `20,000 events/s` (`rτ = 0.30`): `1.3900` vs. `1.4286` (`-2.70%` relative error).
-
-### 5.2 Deterministic Classification Precedence (Classify Path)
-
-Evaluate rules in strict top-to-bottom order; the first matching class rule wins. `metric_q16` is always copied verbatim from `evt.ch_a_q16`.
-
-1. **Sequence, timestamp & overflow flags (always executed, non-short-circuiting):**
-   - If `has_prev`:
-     - If `evt.seq != (uint32_t)(prev_seq + 1U)`: set `HP_FLAG_SEQ_GAP`, increment `seq_gap_count`.
-     - Compute `dt_us = (uint32_t)(evt.timestamp_us - prev_timestamp_us)`.
-     - If `(int32_t)dt_us < 0`: set `HP_FLAG_TIME_REVERSAL`, increment `time_reversal_count`.
-   - If `ring_overflow_pending`: set `HP_FLAG_RING_OVERFLOW` and clear the pending latch.
-2. **Saturation & range artifact (`HP_CLASS_ARTIFACT`):**
-   - If `(evt.flags & (HP_EVT_FLAG_SAT_CH_A | HP_EVT_FLAG_SAT_CH_B)) != 0U` OR `evt.ch_a_q16 > HP_ART_VOL_MAX_Q16` OR `evt.ch_b_q16 > HP_OPT_MAX_Q16`:
-     set `HP_FLAG_SATURATED`, emit `HP_CLASS_ARTIFACT`.
-   - Else if `evt.ch_a_q16 < 0` OR `evt.ch_b_q16 < 0`:
-     emit `HP_CLASS_ARTIFACT`.
-   - Else if `evt.width_us < HP_WIDTH_MIN_US` OR `evt.width_us > HP_WIDTH_MAX_US`:
-     set `HP_FLAG_INVALID_WIDTH`, emit `HP_CLASS_ARTIFACT`.
-3. **Coincidence (`HP_CLASS_COINCIDENCE`):**
-   - If `(evt.flags & HP_EVT_FLAG_COINC_HINT) != 0U` OR `(has_prev && !time_reversal && dt_us < HP_DEAD_TIME_US)`:
-     set `HP_FLAG_COINCIDENCE`, emit `HP_CLASS_COINCIDENCE`.
-4. **Debris (`HP_CLASS_DEBRIS`):**
-   - If `evt.ch_a_q16 < HP_DEBRIS_VOL_MAX_Q16`:
-     set `HP_FLAG_BELOW_THRESHOLD`, emit `HP_CLASS_DEBRIS`.
-5. **Platelet (`HP_CLASS_PLT`):**
-   - If `evt.ch_a_q16 >= HP_PLT_VOL_MIN_Q16` AND `evt.ch_a_q16 <= HP_PLT_VOL_MAX_Q16` AND `evt.ch_b_q16 <= HP_OPT_PLT_MAX_Q16`:
-     emit `HP_CLASS_PLT`.
-6. **White Blood Cell (`HP_CLASS_WBC`, checked before RBC for optical overlap):**
-   - If `(evt.ch_a_q16 >= HP_WBC_VOL_MIN_Q16 && evt.ch_a_q16 <= HP_WBC_VOL_MAX_Q16)`
-     OR `(evt.ch_a_q16 >= HP_RBC_VOL_MIN_Q16 && evt.ch_a_q16 < HP_RBC_VOL_MAX_Q16 && evt.ch_b_q16 >= HP_OPT_WBC_MIN_Q16)`:
-     emit `HP_CLASS_WBC`.
-7. **Red Blood Cell (`HP_CLASS_RBC`):**
-   - If `evt.ch_a_q16 >= HP_RBC_VOL_MIN_Q16` AND `evt.ch_a_q16 < HP_RBC_VOL_MAX_Q16` AND `evt.ch_b_q16 < HP_OPT_WBC_MIN_Q16`:
-     emit `HP_CLASS_RBC`.
-8. **Fallback (`HP_CLASS_UNKNOWN`):**
-   - Otherwise emit `HP_CLASS_UNKNOWN` (e.g., `(20.0, 36.0) fL` PLT/RBC ambiguity zone or small-volume pulse with optical scatter `> 10.0`).
-9. **State update (unconditional after every processed event):**
-   - Set `prev_seq = evt.seq`, `prev_timestamp_us = evt.timestamp_us`, `has_prev = true`.
-
-### 5.3 Histogram, Window Mean & Dead-Time Correction
-
-1. **Histogram (`HP_HIST_BINS = 32U`, range `[0.0, 512.0) fL`, `16.0 fL/bin`):**
-   - Zero-division bin index (unsigned shift only):
-     - If `metric_q16 <= HP_HIST_MIN_Q16`, `bin = 0U`.
-     - Else `idx = ((uint32_t)((int64_t)metric_q16 - (int64_t)HP_HIST_MIN_Q16)) >> HP_HIST_SHIFT`; `bin = (idx >= HP_HIST_BINS) ? (HP_HIST_BINS - 1U) : idx`.
-   - Population mapping reference: DEBRIS + PLT (`0–20 fL`) fall in bins `0–1`; normal RBC MCV (`80–100 fL`) falls in bins `5–6`; RBC (`36–160 fL`) spans bins `2–9`; intact WBC (`160–450 fL`) spans bins `10–28`; `>= 496 fL` clamps to bin `31`.
-   - Bin counters saturate at `UINT32_MAX`; on saturation, increment `overflow_count`.
-2. **Window mean (`mean_metric_q16`):**
-   - Accumulate `int64_t sum_q16` and `uint32_t count` over events in the window.
-   - If `count == 0U`, emit `0` (and latch `HP_FLAG_DIV_GUARD`).
-   - Compute outside the classify path (in `Telemetry_Task` / telemetry phase) using round-half-away-from-zero magnitude division, clamped to `[INT32_MIN, INT32_MAX]`.
-   - Avoid linking `__aeabi_ldivmod` in the classify path; telemetry scaling may bound `sum_q16` or use an explicit shift/unsigned helper.
-3. **Coincidence correction (per window, telemetry path, zero `libm`):**
-   - Pure integer / Q16.16 second-order non-paralyzable/Poisson dead-time approximation (no `exp()`, `log()`, or floats):
-     - Let `rt_q16` be the dimensionless occupancy estimate computed with round-half-away-from-zero `(raw_total * HP_DEAD_TIME_US * HP_Q16_ONE + (window_us >> 1U)) / window_us` in Q16.16 (where `window_us = (uint32_t)(window_end_us - window_start_us)`; guard `(raw_total == 0U) || (window_us == 0U) || (window_us >= 0x80000000U)` -> `rt_q16 = 0` and latch `HP_FLAG_DIV_GUARD` where applicable), clamped to `[0, HP_RT_MAX_Q16]` (`<= 0.50`).
-     - `factor_q16 = HP_Q16_ONE + rt_q16 + hp_q16_mul_sat(rt_q16, rt_q16)` (clamped to `INT32_MAX`).
-     - `corrected_total = clamp_u32((raw_total * (uint64_t)factor_q16 + (1ULL << 15)) >> 16)`, lower-bounded by `raw_total`. Assign `index_q16 = factor_q16`.
-
----
-
-## 6. FreeRTOS Task Architecture & Priority Hierarchy
-
-Strict 3-task hierarchy isolating Layer 1 acquisition from Layers 2 and 3:
-
-| Task | Priority | Role | Blocking / Sync Mechanism |
-| :--- | ---: | :--- | :--- |
-| `Pulse_ISR_Task` | `3` (highest) | Layer 1 — receives DMA/timer ISR trigger, validates framing/sequence, writes events into SPSC ring, tracks drops | Direct-to-task notification from ISR (`prio 0x40U`) |
-| `Classify_Task` | `2` | Layer 2 — drains SPSC event ring, runs pure integer/Q16.16 classifier (no `int64_t` division), emits `hp_class_record_t`, updates histogram/stats | Direct-to-task notification from `Pulse_ISR_Task` |
-| `Telemetry_Task` | `1` | Layer 3 — periodically snapshots stats, computes CRC-32 telemetry frame & health record, transmits via UART | `xTaskDelayUntil()` / notification |
-| Idle | `0` (lowest) | Calls `vApplicationIdleHook()` | FreeRTOS scheduler |
-
-**Mandatory scheduler & safety settings:**
-- `configMAX_PRIORITIES = 4`
-- `configUSE_PREEMPTION = 1`
-- `configUSE_TIME_SLICING = 0`
-- `configUSE_MUTEXES = 0` (priority inversion impossible by construction)
-- `configUSE_COUNTING_SEMAPHORES = 0`
-- `configCHECK_FOR_STACK_OVERFLOW = 2`
-- `configUSE_IDLE_HOOK = 1`
-- `INCLUDE_uxTaskGetStackHighWaterMark = 1`
-- Inter-task data uses **lock-free SPSC ring buffers** (single producer, single consumer, power-of-two capacity with bitmask indexing and acquire/release memory barriers — zero mutexes).
-
-**Required application hooks:**
-- `vApplicationGetIdleTaskMemory(...)`
-- `vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)`
-- `app_fatal(const char *file, int line)` (target of `configASSERT`)
-
----
-
-## 7. Static-Only Memory Budget
-
-> **Note:** The values below are **design budgets** (not measured outputs). Every build must verify actual `.data` + `.bss` + stacks using `arm-none-eabi-size` against the **<= 28,672 B** internal target and **< 32,768 B** hard PS limit.
-
-| Component | Sizing Rule | Budget (bytes) |
-| :--- | :--- | ---: |
-| `Pulse_ISR_Task` stack | `512` words × 4 B | 2,048 |
-| `Classify_Task` stack | `512` words × 4 B | 2,048 |
-| `Telemetry_Task` stack | `768` words × 4 B | 3,072 |
-| Idle task stack | `configMINIMAL_STACK_SIZE` (`128` words × 4 B) | 512 |
-| Task TCBs (`StaticTask_t` × 4) | ~96 B per TCB (exact checked by build) | 384 |
-| Event SPSC ring (`HP_EVENT_RING_CAP = 512U`) | `512 × 20 B` (`hp_pulse_event_t`) | 10,240 |
-| Classified record SPSC ring (`HP_CLASS_RING_CAP = 128U`) | `128 × 16 B` (`hp_class_record_t`) | 2,048 |
-| Telemetry frame buffers (`2 × 204 B`) + health record (`16 B`) | Double-buffered output | 424 |
-| Main / ISR stack (MSP, linker-reserved) | Cortex-M4 exception/ISR stack | 2,048 |
-| Kernel, counters, histograms, alignment slack | Static `.data`/`.bss` | 1,024 |
-| **Planned total** | | **23,848** |
-| **Headroom to internal target (`28,672 B`)** | | **4,824** |
-| **Headroom to hard PS limit (`32,768 B`)** | | **8,920** |
-
----
-
-## 8. Throughput, Burst Depth & Zero-Drop Contract
-
-- **Burst rate target:** Sustain bursts up to **`20,000 events/s`** (50 µs mean inter-arrival interval) with **zero dropped events** and **zero queue overflows**.
-- **Event ring sizing:** `HP_EVENT_RING_CAP = 512U` (power of two; mask `0x1FFU`). At `20,000 events/s`, the ring buffers `25.6 ms` of continuous arrivals even with zero consumer drain.
-- **Explicit counters (monotonic, saturating at `UINT32_MAX`):**
-  - `rx_total` — events received from input source
-  - `enqueued_total` — events successfully written to event ring
-  - `classified_total` — events drained and classified
-  - `drop_count` — events rejected due to full ring/queue
-  - `ring_overflow_count` — ring overflow occurrences
-  - `seq_gap_count` — detected sequence discontinuities
-  - `time_reversal_count` — detected wrap-aware timestamp regressions
-- **Zero-drop acceptance invariant:**
-  `rx_total == enqueued_total == classified_total`, `drop_count == 0`, `ring_overflow_count == 0`.
-- **Overflow policy (fail-safe):** Drop the **newest** incoming event without overwriting unread slots, increment `drop_count` and `ring_overflow_count`, and latch `HP_FLAG_RING_OVERFLOW` on the next emitted `hp_class_record_t`.
-
----
-
-## 9. Host C++ / SystemC Behavioral Equivalence Rules
-
-1. **Independent implementation:**
-   - `firmware/` (bare-metal C + FreeRTOS V11.3.0) and `model_systemc/` (C++17 + SystemC 2.3.4) share **no source or header files**.
-   - Both derive types, constants, arithmetic rules, record layouts, and CRC-32 solely from this document.
-2. **Identical fixed-point stimulus vectors:**
-   - Cross-target tests supply exact integer records (`seq`, `timestamp_us`, `ch_a_q16`, `ch_b_q16`, `width_us`, `flags`).
-   - Floating-point stimulus conversion happens offline in the stimulus generator, never inside firmware or the behavioral model.
-3. **Bit-for-bit parity criteria:**
-   - Every emitted `hp_class_record_t` matches byte-for-byte (`seq`, `timestamp_us`, `metric_q16`, `class_code`, `reserved`, `flags`).
-   - Every emitted `hp_telemetry_frame_t` matches byte-for-byte, **including `crc32`**.
-   - `hp_health_record_t` (stack high-water marks and idle counter) is firmware-only and excluded from cross-target parity.
-4. **Required verification gates (before committing):**
-   - `bash scripts/smoke.sh` prints `SMOKE: ALL PASS`.
-   - Host Unity tests pass under `-fsanitize=address,undefined`.
-   - Firmware builds with `-Werror -Wdouble-promotion`, zero VFP opcodes, zero `__aeabi_f*`/`__aeabi_d*` symbols, zero `__aeabi_ldivmod` in the classify path, and RAM `<= 28,672 B` (hard fail `< 32,768 B`).
-   - `cppcheck` clean on firmware/core C sources; `ruff` and `pytest` clean on Python scripts.
-   - QEMU `mps2-an386` boot test passes using `-serial file:<uart_log>` with UART drain before semihosting exit (`bkpt 0xAB`).
-   - Independent SystemC parity test matches firmware output bit-for-bit.
+| ID | Question |
+|---|---|
+| C-1 | Are uint64 integer intermediates and accumulators acceptable under "32-bit Q16.16 only"? |
+| C-2 | A telemetry stall of unbounded length must overflow any finite report ring. Is a counted report overflow, with lossless cumulative statistics, acceptable? |
+| C-3 | Must run-level flags carry their own confidence? |
+| C-4 | May the stated core clock differ from 80 MHz? |
+| C-5 | Is external stimulus memory in QEMU excluded from the 32 KB? |
+| C-6 | Is a quiet warm-up preamble allowed in the judges' streams? If not, warm-up loses pulses. |
