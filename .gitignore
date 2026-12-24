@@ -27,3 +27,5 @@ Thumbs.db
 # Vendored third-party repos (pinned via *.COMMIT)
 third_party/FreeRTOS-Kernel/
 third_party/Unity/
+
+compile_commands.json
